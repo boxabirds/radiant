@@ -115,6 +115,12 @@ The gallery frontend is SvelteKit 2 + Svelte 5. Shaders themselves require no bu
 
 See [CONTRIBUTORS.md](CONTRIBUTORS.md) for local development setup, conventions, and how to add new shaders.
 
+## macOS Screen Saver: Known Issue
+
+The `radiant-screensaver/` directory contains a native macOS Metal screen saver. Be aware that **macOS Sonoma and later have a bug where the `legacyScreenSaver` process is never told to stop after the screen saver is dismissed**. The process continues rendering Metal shaders at 60fps invisibly in the background, consuming GPU and CPU indefinitely. Over time this will starve WindowServer of GPU time, causing system-wide freezes (e.g. 2-3s hangs when switching workspaces).
+
+**Workaround:** After dismissing the screen saver, check Activity Monitor for a `legacyScreenSaver` process and kill it manually. Alternatively, disable the screen saver while doing GPU-intensive work.
+
 ## License
 
 [MIT](LICENSE) — Copyright (c) 2025 Paul Bakaus

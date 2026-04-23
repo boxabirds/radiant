@@ -44,6 +44,7 @@ class RadiantScreenSaverView: ScreenSaverView {
     private var displayLink: CVDisplayLink?
     private var startTime: CFTimeInterval = 0
     private var frameCount = 0
+    private var paused = false
 
     // Cycling
     private var shuffledOrder: [Int] = []
@@ -58,6 +59,7 @@ class RadiantScreenSaverView: ScreenSaverView {
         self.animationTimeInterval = 1.0 / 60.0
         setupMetal()
         setupCycling()
+        setupLifecycleObservers()
     }
 
     required init?(coder: NSCoder) {
@@ -65,7 +67,86 @@ class RadiantScreenSaverView: ScreenSaverView {
         self.animationTimeInterval = 1.0 / 60.0
         setupMetal()
         setupCycling()
+        setupLifecycleObservers()
     }
+
+    deinit {
+        teardown()
+    }
+
+    // MARK: - Lifecycle observers (macOS won't call stopAnimation — defend ourselves)
+
+    private func setupLifecycleObservers() {
+        // Self-terminate when screensaver is dismissed (Sonoma+ bug: stopAnimation never called)
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(screenSaverWillStop),
+            name: NSNotification.Name("com.apple.screensaver.willstop"),
+            object: nil
+        )
+
+        // Pause rendering when display sleeps
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(displayDidSleep),
+            name: NSWorkspace.screensDidSleepNotification,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(displayDidWake),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil
+        )
+
+        // Throttle under thermal pressure
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(thermalStateChanged),
+            name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func screenSaverWillStop(_ note: Notification) {
+        teardown()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            exit(0)
+        }
+    }
+
+    @objc private func displayDidSleep(_ note: Notification) {
+        paused = true
+        if let link = displayLink { CVDisplayLinkStop(link) }
+    }
+
+    @objc private func displayDidWake(_ note: Notification) {
+        paused = false
+        if let link = displayLink { CVDisplayLinkStart(link) }
+    }
+
+    @objc private func thermalStateChanged(_ note: Notification) {
+        let state = ProcessInfo.processInfo.thermalState
+        if state == .serious || state == .critical {
+            paused = true
+            if let link = displayLink { CVDisplayLinkStop(link) }
+        } else if paused {
+            paused = false
+            if let link = displayLink { CVDisplayLinkStart(link) }
+        }
+    }
+
+    private func teardown() {
+        if let link = displayLink {
+            CVDisplayLinkStop(link)
+            displayLink = nil
+        }
+        DistributedNotificationCenter.default().removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - Metal setup
 
     private func setupMetal() {
         startTime = CACurrentMediaTime()
@@ -115,10 +196,31 @@ class RadiantScreenSaverView: ScreenSaverView {
 
     private func loadShaderLibrary(device: MTLDevice) -> MTLLibrary? {
         let bundle = Bundle(for: type(of: self))
+
+        // Prefer pre-compiled metallib
         if let libURL = bundle.url(forResource: "default", withExtension: "metallib") {
             return try? device.makeLibrary(URL: libURL)
         }
-        return device.makeDefaultLibrary()
+
+        // Fallback: compile bundled .metal sources at runtime
+        guard let resourcePath = bundle.resourceURL?.path else { return nil }
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(atPath: resourcePath) else { return nil }
+        let metalFiles = files.filter { $0.hasSuffix(".metal") }.sorted()
+        guard !metalFiles.isEmpty else { return nil }
+
+        var combined = ""
+        for file in metalFiles {
+            let name = file.replacingOccurrences(of: ".metal", with: "")
+            if let url = bundle.url(forResource: name, withExtension: "metal"),
+               let src = try? String(contentsOf: url) {
+                combined += src + "\n"
+            }
+        }
+
+        let options = MTLCompileOptions()
+        options.fastMathEnabled = true
+        return try? device.makeLibrary(source: combined, options: options)
     }
 
     private func setupCycling() {
@@ -178,6 +280,8 @@ class RadiantScreenSaverView: ScreenSaverView {
     // MARK: - Render
 
     func renderFrame() {
+        guard !paused else { return }
+
         frameCount += 1
         guard let metalLayer = metalLayer,
               let commandQueue = commandQueue,

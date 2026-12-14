@@ -6,7 +6,7 @@
  *
  * Two cascaded BiquadFilterNodes (lowpass) give 24dB/oct rolloff.
  * Cutoff tracks a composite "sharpness" derived from the visual uniform buffer,
- * modulated by a ~0.08Hz LFO computed in JS each frame.
+ * modulated by a ~0.04Hz LFO computed in JS each frame.
  */
 
 import {
@@ -76,21 +76,24 @@ export class MorphAudio {
 	/** Fetch + decode MP3, build audio graph. Does NOT start playback. */
 	static async create(url: string): Promise<MorphAudio> {
 		const ctx = new AudioContext();
-		// Keep suspended until user gesture triggers start()
-		if (ctx.state === 'running') await ctx.suspend();
-
-		const resp = await fetch(url);
-		const arrayBuf = await resp.arrayBuffer();
-		const audioBuffer = await ctx.decodeAudioData(arrayBuf);
-
-		return new MorphAudio(ctx, audioBuffer);
+		// Start/resume synchronously in the input gesture, before the network
+		// fetch and decode await points consume the browser's transient activation.
+		try {
+			if (ctx.state === 'suspended') await ctx.resume();
+			const resp = await fetch(url);
+			if (!resp.ok) throw new Error(`Audio request failed: ${resp.status} ${resp.statusText}`);
+			const arrayBuf = await resp.arrayBuffer();
+			const audioBuffer = await ctx.decodeAudioData(arrayBuf);
+			return new MorphAudio(ctx, audioBuffer);
+		} catch (err) {
+			await ctx.close();
+			throw err;
+		}
 	}
 
 	/** Resume context + start looped playback with fade-in. Idempotent. */
 	async start(): Promise<void> {
 		if (this._started) return;
-		this._started = true;
-
 		await this.ctx.resume();
 
 		this.source = this.ctx.createBufferSource();
@@ -98,6 +101,7 @@ export class MorphAudio {
 		this.source.loop = true;
 		this.source.connect(this.lpf1);
 		this.source.start();
+		this._started = true;
 
 		// Gentle fade-in
 		const now = this.ctx.currentTime;
